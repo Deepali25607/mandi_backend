@@ -37,6 +37,7 @@ export interface CashInHandRow {
 export interface CashInHandBreakdown {
   date: string;
   cashSales: number;
+  cashCollections: number;
   cashExpenses: number;
   depositsToBank: number;
   withdrawalsFromBank: number;
@@ -157,20 +158,25 @@ export class DashboardService {
   }
 
   /**
-   * Today's Cash in Hand = Cash Sales − Cash Expenses − net Bank Deposits.
-   * Only CASH-mode sales/expenses count (bank-linked modes land in the bank,
-   * not the cash drawer). Cash→bank transfers reduce cash; bank→cash add to it.
-   * Returns an itemised breakdown of every cash movement for the day.
+   * Today's Cash in Hand = Cash Sales + Cash Collections − Cash Expenses
+   * − net Bank Deposits. Only CASH-mode sales/collections/expenses count
+   * (bank-linked modes land in the bank, not the cash drawer). Cash→bank
+   * transfers reduce cash; bank→cash add to it. Returns an itemised breakdown
+   * of every cash movement for the day.
    */
   async cashInHand(user: AuthUser, date?: string): Promise<CashInHandBreakdown> {
     const organizationId = user.organizationId!;
     const branchId = user.branchId ?? '';
     const day = date ?? toDateStr(new Date());
 
-    const [sales, expenses, transfers] = await Promise.all([
+    const [sales, collections, expenses, transfers] = await Promise.all([
       this.sales.find({
         where: { organizationId, branchId, date: day, paymentMode: PaymentMode.CASH },
         order: { saleNumber: 'ASC' },
+      }),
+      this.collections.find({
+        where: { organizationId, branchId, date: day, paymentMode: PaymentMode.CASH },
+        order: { collectionNumber: 'ASC' },
       }),
       this.expenses.find({
         where: { organizationId, branchId, date: day, paymentMode: PaymentMode.CASH },
@@ -180,6 +186,8 @@ export class DashboardService {
     ]);
 
     const cashSales = round2(sales.reduce((s, r) => s + r.grossAmount, 0));
+    // Cash received from customers (net of any charges deducted at source).
+    const cashCollections = round2(collections.reduce((s, c) => s + (c.amount - c.charges), 0));
     const cashExpenses = round2(expenses.reduce((s, e) => s + e.amount, 0));
     const depositsToBank = round2(
       transfers.filter((t) => t.direction === TransferDirection.CASH_TO_BANK).reduce((s, t) => s + t.amount, 0),
@@ -187,10 +195,13 @@ export class DashboardService {
     const withdrawalsFromBank = round2(
       transfers.filter((t) => t.direction === TransferDirection.BANK_TO_CASH).reduce((s, t) => s + t.amount, 0),
     );
-    const net = round2(cashSales - cashExpenses - (depositsToBank - withdrawalsFromBank));
+    const net = round2(
+      cashSales + cashCollections - cashExpenses - (depositsToBank - withdrawalsFromBank),
+    );
 
     const rows: CashInHandRow[] = [
       ...sales.map((s) => ({ voucher: s.saleNumber, particulars: 'Cash sale', inflow: round2(s.grossAmount), outflow: 0 })),
+      ...collections.map((c) => ({ voucher: c.collectionNumber, particulars: 'Cash collection', inflow: round2(c.amount - c.charges), outflow: 0 })),
       ...expenses.map((e) => ({ voucher: e.expenseNumber, particulars: `Cash expense (${e.category})`, inflow: 0, outflow: round2(e.amount) })),
       ...transfers.map((t) => {
         const toBank = t.direction === TransferDirection.CASH_TO_BANK;
@@ -203,7 +214,7 @@ export class DashboardService {
       }),
     ];
 
-    return { date: day, cashSales, cashExpenses, depositsToBank, withdrawalsFromBank, net, rows };
+    return { date: day, cashSales, cashCollections, cashExpenses, depositsToBank, withdrawalsFromBank, net, rows };
   }
 
   /**
