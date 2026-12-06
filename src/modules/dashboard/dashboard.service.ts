@@ -127,7 +127,8 @@ export class DashboardService {
       this.topSuppliersByNet(organizationId),
     ]);
 
-    const inventoryValue = inventory.reduce((s, r) => s + r.stockValue, 0);
+    // Dashboard shows total on-hand quantity (not value) per the owner's ask.
+    const inventoryQty = inventory.reduce((s, r) => s + r.qtyAvailable, 0);
     const grossProfit = round2(todayCommission + todayMarketFee);
 
     return {
@@ -140,7 +141,7 @@ export class DashboardService {
         { key: 'cashInHand', label: "Today's Cash in Hand", value: cashInHand.net, format: 'currency', icon: 'wallet' },
         { key: 'outstandingReceivable', label: 'To Collect', value: outstanding.receivable, format: 'currency', icon: 'receivable' },
         { key: 'outstandingPayable', label: 'To Pay', value: outstanding.payable, format: 'currency', icon: 'payable' },
-        { key: 'inventoryValue', label: 'Inventory Value', value: round2(inventoryValue), format: 'currency', icon: 'box' },
+        { key: 'inventoryValue', label: 'Inventory Qty', value: round2(inventoryQty), format: 'count', icon: 'box' },
         { key: 'commissionEarned', label: "Commission (today)", value: round2(todayCommission), format: 'currency', icon: 'percent' },
         { key: 'grossProfit', label: 'Gross Profit (today)', value: grossProfit, format: 'currency', icon: 'trend' },
       ],
