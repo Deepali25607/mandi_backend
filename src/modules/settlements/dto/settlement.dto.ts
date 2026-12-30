@@ -57,6 +57,18 @@ export class CreateBillDto {
   @IsOptional() @IsString() notes?: string;
 }
 
+/**
+ * Correct a bill. Supplier, scope and period are fixed because they decide which
+ * sales the bill covers — to change those, delete the bill and generate it again.
+ */
+export class UpdateBillDto {
+  @IsOptional() @IsDateString() date?: string;
+  @IsOptional() @IsNumber() @Min(0) labourCharges?: number;
+  @IsOptional() @IsNumber() @Min(0) crateCharges?: number;
+  @IsOptional() @IsNumber() @Min(0) otherCharges?: number;
+  @IsOptional() @IsString() notes?: string;
+}
+
 export class CreatePaymentDto {
   @IsUUID()
   supplierId: string;

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import {
   AuthUser,
   CurrentUser,
@@ -8,7 +8,7 @@ import { Role } from '@/common/enums/role.enum';
 import { RequireFeature } from '@/common/decorators/feature.decorator';
 import { PlatformFeature } from '@/common/enums/feature.enum';
 import { ExpensesService } from './expenses.service';
-import { CreateExpenseDto } from './dto/expense.dto';
+import { CreateExpenseDto, UpdateExpenseDto } from './dto/expense.dto';
 
 @RequireFeature(PlatformFeature.EXPENSES)
 @Controller('expenses')
@@ -34,5 +34,23 @@ export class ExpensesController {
   @Post()
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateExpenseDto) {
     return this.expenses.create(user, dto);
+  }
+
+  // Correcting or removing a recorded expense rewrites the cash/bank books,
+  // so only the org admin may do it.
+  @Roles(Role.ORG_ADMIN)
+  @Patch(':id')
+  update(
+    @CurrentUser('organizationId') orgId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateExpenseDto,
+  ) {
+    return this.expenses.update(orgId, id, dto);
+  }
+
+  @Roles(Role.ORG_ADMIN)
+  @Delete(':id')
+  remove(@CurrentUser('organizationId') orgId: string, @Param('id', ParseUUIDPipe) id: string) {
+    return this.expenses.remove(orgId, id);
   }
 }

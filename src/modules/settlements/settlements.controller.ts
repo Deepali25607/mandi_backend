@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import {
   AuthUser,
   CurrentUser,
@@ -8,7 +8,7 @@ import { Role } from '@/common/enums/role.enum';
 import { RequireFeature } from '@/common/decorators/feature.decorator';
 import { PlatformFeature } from '@/common/enums/feature.enum';
 import { SettlementsService } from './settlements.service';
-import { CreateBillDto, CreatePaymentDto, PreviewBillDto } from './dto/settlement.dto';
+import { CreateBillDto, CreatePaymentDto, PreviewBillDto, UpdateBillDto } from './dto/settlement.dto';
 
 @RequireFeature(PlatformFeature.SETTLEMENTS)
 @Controller('settlements')
@@ -40,6 +40,39 @@ export class SettlementsController {
   @Post('bills')
   createBill(@CurrentUser() user: AuthUser, @Body() dto: CreateBillDto) {
     return this.settlements.createBill(user, dto);
+  }
+
+  // Correcting or reversing a settlement changes supplier dues and the books,
+  // so only the org admin may do it.
+  @Roles(Role.ORG_ADMIN)
+  @Patch('bills/:id')
+  updateBill(
+    @CurrentUser('organizationId') orgId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateBillDto,
+  ) {
+    return this.settlements.updateBill(orgId, id, dto);
+  }
+
+  @Roles(Role.ORG_ADMIN)
+  @Delete('bills/:id')
+  removeBill(@CurrentUser('organizationId') orgId: string, @Param('id', ParseUUIDPipe) id: string) {
+    return this.settlements.removeBill(orgId, id);
+  }
+
+  @Get('bills/:id/payments')
+  billPayments(@CurrentUser('organizationId') orgId: string, @Param('id', ParseUUIDPipe) id: string) {
+    return this.settlements.billPayments(orgId, id);
+  }
+
+  @Roles(Role.ORG_ADMIN)
+  @Delete('bills/:id/payments/:paymentId')
+  removeBillPayment(
+    @CurrentUser('organizationId') orgId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('paymentId', ParseUUIDPipe) paymentId: string,
+  ) {
+    return this.settlements.removeBillPayment(orgId, id, paymentId);
   }
 
   // ---- Supplier payments ----

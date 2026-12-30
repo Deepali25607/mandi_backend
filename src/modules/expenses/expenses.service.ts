@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Between, FindOptionsWhere, Repository } from 'typeorm';
 import { AuthUser } from '@/common/decorators/current-user.decorator';
@@ -13,6 +13,8 @@ interface CreateExpenseInput {
   paymentMode?: PaymentMode;
   notes?: string;
 }
+
+type UpdateExpenseInput = Partial<CreateExpenseInput>;
 
 @Injectable()
 export class ExpensesService {
@@ -47,6 +49,30 @@ export class ExpensesService {
         createdByUserId: user.id,
       }),
     );
+  }
+
+  /** Apply only the supplied fields; the expense number never changes. */
+  async update(organizationId: string, id: string, dto: UpdateExpenseInput): Promise<Expense> {
+    const expense = await this.findOne(organizationId, id);
+    // Optional DTO fields also let null through; treat it as "not supplied".
+    expense.date = dto.date ?? expense.date;
+    expense.category = dto.category?.trim().toLowerCase() || expense.category;
+    expense.amount = dto.amount ?? expense.amount;
+    expense.paymentMode = dto.paymentMode ?? expense.paymentMode;
+    expense.notes = dto.notes ?? expense.notes;
+    return this.repo.save(expense);
+  }
+
+  async remove(organizationId: string, id: string): Promise<{ deleted: true }> {
+    await this.findOne(organizationId, id);
+    await this.repo.delete({ id, organizationId });
+    return { deleted: true };
+  }
+
+  private async findOne(organizationId: string, id: string): Promise<Expense> {
+    const expense = await this.repo.findOne({ where: { id, organizationId } });
+    if (!expense) throw new NotFoundException('Expense not found');
+    return expense;
   }
 
   /** Category suggestions: built-in defaults + every category this org has used. */

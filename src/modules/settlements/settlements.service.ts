@@ -1,6 +1,6 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, In, IsNull, Repository } from 'typeorm';
+import { Between, EntityManager, In, IsNull, Repository } from 'typeorm';
 import { AuthUser } from '@/common/decorators/current-user.decorator';
 import { nextDocNumber } from '@/common/utils/doc-number.util';
 import { PaymentMode } from '@/common/enums/domain.enum';
@@ -73,6 +73,8 @@ interface CreateBillInput {
   notes?: string;
 }
 
+type UpdateBillInput = Partial<Pick<CreateBillInput, 'date' | 'labourCharges' | 'crateCharges' | 'otherCharges' | 'notes'>>;
+
 interface CreatePaymentInput {
   supplierId: string;
   date: string;
@@ -127,6 +129,10 @@ export class SettlementsService implements OnModuleInit {
     const bills = await this.bills.find({ order: { createdAt: 'ASC' } });
     let stamped = 0;
     for (const b of bills) {
+      // Only bills that pre-date stamping. A bill that already owns its lines
+      // must not absorb others in its period — e.g. sales released when an
+      // overlapping bill was deleted, or entered after the bill was made.
+      if (await this.saleLines.exists({ where: { supplierBillId: b.id } })) continue;
       const qb = this.saleLines.createQueryBuilder().update(SaleLine).set({ supplierBillId: b.id })
         .where('supplier_bill_id IS NULL')
         .andWhere('sale_id IN (SELECT s.id FROM sales s WHERE s.organization_id = :org AND s.date BETWEEN :from AND :to)', { org: b.organizationId, from: b.fromDate, to: b.toDate })
@@ -419,8 +425,7 @@ export class SettlementsService implements OnModuleInit {
           otherCharges: other,
           netPayable,
           advanceAdjusted,
-          // Fully covered by advances → nothing left to pay.
-          status: advanceAdjusted >= netPayable && netPayable > 0 ? SupplierBillStatus.PAID : SupplierBillStatus.FINALISED,
+          status: statusFromAdvance(netPayable, advanceAdjusted),
           notes: dto.notes,
           createdByUserId: user.id,
         }),
@@ -460,6 +465,86 @@ export class SettlementsService implements OnModuleInit {
     const bill = await this.bills.findOne({ where: { id, organizationId } });
     if (!bill) throw new NotFoundException('Supplier bill not found');
     return bill;
+  }
+
+  /** Correct a bill's date, notes or manual deductions; net payable follows. */
+  async updateBill(organizationId: string, id: string, dto: UpdateBillInput): Promise<SupplierBill> {
+    return this.bills.manager.transaction(async (manager) => {
+      const bill = await this.lockBill(manager, organizationId, id);
+      // Optional DTO fields also let null through; treat it as "not supplied".
+      const labour = dto.labourCharges ?? bill.labourCharges;
+      const crate = dto.crateCharges ?? bill.crateCharges;
+      const other = dto.otherCharges ?? bill.otherCharges;
+      bill.date = dto.date ?? bill.date;
+      bill.notes = dto.notes ?? bill.notes;
+
+      if (labour !== bill.labourCharges || crate !== bill.crateCharges || other !== bill.otherCharges) {
+        await this.assertNoPayments(manager, bill, 'changing its amounts');
+        bill.labourCharges = labour;
+        bill.crateCharges = crate;
+        bill.otherCharges = other;
+        bill.netPayable = round2(
+          bill.grossSales - bill.commissionAmount - bill.marketFeeAmount - bill.transportCharges - labour - crate - other,
+        );
+        bill.status = statusFromAdvance(bill.netPayable, bill.advanceAdjusted);
+      }
+      return manager.save(bill);
+    });
+  }
+
+  /**
+   * Reverse a settlement: its sales, freight and advances become unsettled
+   * again, so they can be edited or picked up by a new bill.
+   */
+  async removeBill(organizationId: string, id: string): Promise<{ deleted: true }> {
+    return this.bills.manager.transaction(async (manager) => {
+      const bill = await this.lockBill(manager, organizationId, id);
+      await this.assertNoPayments(manager, bill, 'deleting it');
+      await manager.update(SaleLine, { supplierBillId: id }, { supplierBillId: null });
+      await manager.update(StockLot, { organizationId, freightBillId: id }, { freightBillId: null });
+      // Only advances can remain here; they go back to waiting on their lot.
+      await manager.update(SupplierPayment, { organizationId, billId: id }, { billId: null });
+      await manager.delete(SupplierBill, { id, organizationId });
+      return { deleted: true as const };
+    });
+  }
+
+  /** Payments recorded against a bill (excludes advances adjusted on it). */
+  async billPayments(organizationId: string, billId: string): Promise<SupplierPayment[]> {
+    await this.findBill(organizationId, billId);
+    return this.payments.find({
+      where: { organizationId, billId, lotId: IsNull() },
+      order: { date: 'ASC', createdAt: 'ASC' },
+    });
+  }
+
+  /** Remove a wrongly recorded bill payment; the bill reopens once none are left. */
+  async removeBillPayment(organizationId: string, billId: string, paymentId: string): Promise<{ deleted: true }> {
+    return this.bills.manager.transaction(async (manager) => {
+      const bill = await this.lockBill(manager, organizationId, billId);
+      const res = await manager.delete(SupplierPayment, { id: paymentId, organizationId, billId, lotId: IsNull() });
+      if (!res.affected) throw new NotFoundException('Payment not found on this bill');
+      if ((await this.countPayments(manager, bill)) === 0) {
+        await manager.update(SupplierBill, { id: billId }, { status: statusFromAdvance(bill.netPayable, bill.advanceAdjusted) });
+      }
+      return { deleted: true as const };
+    });
+  }
+
+  private async lockBill(manager: EntityManager, organizationId: string, id: string): Promise<SupplierBill> {
+    const bill = await manager.findOne(SupplierBill, { where: { id, organizationId }, lock: { mode: 'pessimistic_write' } });
+    if (!bill) throw new NotFoundException('Supplier bill not found');
+    return bill;
+  }
+
+  private countPayments(manager: EntityManager, bill: SupplierBill): Promise<number> {
+    return manager.count(SupplierPayment, { where: { organizationId: bill.organizationId, billId: bill.id, lotId: IsNull() } });
+  }
+
+  private async assertNoPayments(manager: EntityManager, bill: SupplierBill, action: string): Promise<void> {
+    if ((await this.countPayments(manager, bill)) > 0) {
+      throw new ConflictException(`${bill.billNumber} has a payment recorded. Remove the payment before ${action}.`);
+    }
   }
 
   async createPayment(user: AuthUser, dto: CreatePaymentInput): Promise<SupplierPayment> {
@@ -558,6 +643,11 @@ export class SettlementsService implements OnModuleInit {
   private nextPaymentNumber(organizationId: string): Promise<string> {
     return nextDocNumber(this.payments.manager, 'supplier_payments', 'payment_number', 'SP', organizationId);
   }
+}
+
+/** Fully covered by advances → nothing left to pay. */
+function statusFromAdvance(netPayable: number, advanceAdjusted: number): SupplierBillStatus {
+  return advanceAdjusted >= netPayable && netPayable > 0 ? SupplierBillStatus.PAID : SupplierBillStatus.FINALISED;
 }
 
 function round2(n: number): number {
