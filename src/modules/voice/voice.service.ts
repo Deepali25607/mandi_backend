@@ -22,6 +22,11 @@ const WHISPER_MODEL = 'whisper-large-v3';
 // free-tier daily limits than the 70b model (which we exhausted in testing).
 const DEFAULT_CHAT_MODEL = 'llama-3.1-8b-instant';
 
+// Coarena (OpenAI-compatible) handles intent parsing when COARENA_API_KEY is
+// set. It has no speech-to-text endpoint, so transcription always uses Groq.
+const COARENA_BASE = 'https://coarena.ai/api/v1';
+const DEFAULT_COARENA_MODEL = 'gpt-6-1-terra';
+
 /** What the LLM extracts from the transcript. */
 interface ParsedIntent {
   intent: 'navigate' | 'record_collection' | 'record_expense' | 'record_cash_transfer' | 'query_report' | 'none';
@@ -70,6 +75,23 @@ export class VoiceService {
     const key = this.config.get<string>('GROQ_API_KEY');
     if (!key) throw new ServiceUnavailableException('GROQ_API_KEY is not configured on the server.');
     return key;
+  }
+
+  /** Chat provider for intent parsing: Coarena when its key is set, else Groq. */
+  private chatProvider(): { base: string; key: string; model: string; extra: Record<string, unknown> } {
+    const key = this.config.get<string>('COARENA_API_KEY')?.trim();
+    if (!key) {
+      return {
+        base: GROQ_BASE,
+        key: this.apiKey(),
+        model: this.config.get<string>('GROQ_CHAT_MODEL', DEFAULT_CHAT_MODEL),
+        extra: {},
+      };
+    }
+    const model = this.config.get<string>('COARENA_CHAT_MODEL') || DEFAULT_COARENA_MODEL;
+    // Skip reasoning to keep voice replies quick. Not every model accepts
+    // "none", so only send it with the default model.
+    return { base: COARENA_BASE, key, model, extra: model === DEFAULT_COARENA_MODEL ? { reasoning_effort: 'none' } : {} };
   }
 
   async handleCommand(
@@ -123,7 +145,7 @@ export class VoiceService {
     return data.text ?? '';
   }
 
-  /** Text → structured intent via a Groq LLM (JSON mode). */
+  /** Text → structured intent via the configured LLM (JSON mode). */
   private async parseIntent(transcript: string): Promise<ParsedIntent> {
     const screens = ASSIGNABLE_SCREENS.map((s) => `${s.path} — ${s.label}`).join('\n');
     const today = new Date().toISOString().slice(0, 10);
@@ -166,11 +188,13 @@ Examples:
 "लास्ट वीक का सेल रिपोर्ट बताओ" → {"intent":"query_report","metric":"sales","from":"<prev Monday>","to":"<prev Sunday>","rangeLabel":"last week"}
 "kitna outstanding hai" → {"intent":"query_report","metric":"outstanding"}`;
 
-    const res = await fetch(`${GROQ_BASE}/chat/completions`, {
+    const provider = this.chatProvider();
+    const res = await fetch(`${provider.base}/chat/completions`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${this.apiKey()}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${provider.key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: this.config.get<string>('GROQ_CHAT_MODEL', DEFAULT_CHAT_MODEL),
+        model: provider.model,
+        ...provider.extra,
         temperature: 0,
         response_format: { type: 'json_object' },
         messages: [
