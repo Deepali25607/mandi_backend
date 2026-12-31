@@ -10,6 +10,22 @@ import { StockLot } from '@/modules/inventory/stock-lot.entity';
 import { SupplierBill, SupplierBillStatus } from './supplier-bill.entity';
 import { SupplierPayment } from './supplier-payment.entity';
 
+/**
+ * What the supplier is owed for one sold line (needs aliases sl, lot, arr).
+ *
+ * Bilty = outright purchase: the supplier is owed the PURCHASE rate from the
+ * arrival, whatever the goods sold for, and no commission or market fee applies.
+ * Commission = the sale decides: supplier-basis gross less commission and fee.
+ * Old Bilty lots saved without a rate have no purchase value, so they stay on
+ * the sale basis rather than dropping to zero.
+ */
+export const IS_BILTY = `(COALESCE(arr.purchase_type, 'bilty') = 'bilty' AND lot.rate > 0)`;
+const LINE_BASE = 'CASE WHEN sl.weight > 0 THEN sl.weight ELSE sl.quantity END';
+const LINE_GROSS = `CASE WHEN ${IS_BILTY} THEN ROUND((${LINE_BASE}) * lot.rate, 2) ELSE COALESCE(sl.supplier_gross_amount, sl.gross_amount) END`;
+const LINE_COMMISSION = `CASE WHEN ${IS_BILTY} THEN 0 ELSE sl.commission_amount END`;
+const LINE_MARKET_FEE = `CASE WHEN ${IS_BILTY} THEN 0 ELSE sl.market_fee_amount END`;
+export const LINE_NET = `CASE WHEN ${IS_BILTY} THEN ROUND((${LINE_BASE}) * lot.rate, 2) ELSE sl.net_amount END`;
+
 export interface SupplierSalesAgg {
   gross: number;
   commission: number;
@@ -264,12 +280,13 @@ export class SettlementsService implements OnModuleInit {
       .createQueryBuilder('sl')
       .innerJoin('stock_lots', 'lot', 'lot.id = sl.lot_id')
       .innerJoin('sales', 's', 's.id = sl.sale_id')
+      .leftJoin('arrivals', 'arr', 'arr.id::text = lot.arrival_id')
       // Dual-rate lines settle at the supplier-basis gross; the customer-rate
       // gross (and the margin between them) never reaches the supplier.
-      .select('COALESCE(SUM(COALESCE(sl.supplier_gross_amount, sl.gross_amount)),0)', 'gross')
-      .addSelect('COALESCE(SUM(sl.commission_amount),0)', 'commission')
-      .addSelect('COALESCE(SUM(sl.market_fee_amount),0)', 'marketFee')
-      .addSelect('COALESCE(SUM(sl.net_amount),0)', 'net')
+      .select(`COALESCE(SUM(${LINE_GROSS}),0)`, 'gross')
+      .addSelect(`COALESCE(SUM(${LINE_COMMISSION}),0)`, 'commission')
+      .addSelect(`COALESCE(SUM(${LINE_MARKET_FEE}),0)`, 'marketFee')
+      .addSelect(`COALESCE(SUM(${LINE_NET}),0)`, 'net')
       .addSelect('COUNT(sl.id)', 'cnt')
       .where('s.organization_id = :organizationId', { organizationId })
       .andWhere('lot.supplier_id = :supplierId', { supplierId })
@@ -292,7 +309,7 @@ export class SettlementsService implements OnModuleInit {
     };
   }
 
-  /** Net sales attributable to each supplier (all time), for outstanding. */
+  /** Net sales attributable to each supplier (all time) — informational, not what we owe. */
   async netSalesBySupplier(organizationId: string): Promise<Map<string, number>> {
     const rows = await this.saleLines
       .createQueryBuilder('sl')
@@ -322,13 +339,14 @@ export class SettlementsService implements OnModuleInit {
       .createQueryBuilder('sl')
       .innerJoin('stock_lots', 'lot', 'lot.id = sl.lot_id')
       .innerJoin('sales', 's', 's.id = sl.sale_id')
+      .leftJoin('arrivals', 'arr', 'arr.id::text = lot.arrival_id')
       .select('lot.id', 'lotId')
       .addSelect('lot.lot_number', 'lotNumber')
       .addSelect('sl.item_id', 'itemId')
       .addSelect('COALESCE(SUM(sl.quantity),0)', 'qty')
       .addSelect('COALESCE(SUM(sl.weight),0)', 'weight')
-      .addSelect('COALESCE(SUM(COALESCE(sl.supplier_gross_amount, sl.gross_amount)),0)', 'gross')
-      .addSelect('COALESCE(SUM(sl.net_amount),0)', 'net')
+      .addSelect(`COALESCE(SUM(${LINE_GROSS}),0)`, 'gross')
+      .addSelect(`COALESCE(SUM(${LINE_NET}),0)`, 'net')
       .addSelect('COUNT(sl.id)', 'lines')
       .where('s.organization_id = :organizationId', { organizationId })
       .andWhere('lot.supplier_id = :supplierId', { supplierId })
@@ -612,16 +630,54 @@ export class SettlementsService implements OnModuleInit {
     return new Map(rows.map((r) => [r.supplierId, parseFloat(r.net)]));
   }
 
-  /** Σ (grossSales − commission − marketFee) per supplier — sales net already billed. */
-  async billedSalesNetBySupplier(organizationId: string): Promise<Map<string, number>> {
-    const rows = await this.bills
-      .createQueryBuilder('b')
-      .select('b.supplier_id', 'supplierId')
-      .addSelect('SUM(b.gross_sales - b.commission_amount - b.market_fee_amount)', 'net')
-      .where('b.organization_id = :organizationId', { organizationId })
-      .groupBy('b.supplier_id')
-      .getRawMany<{ supplierId: string; net: string }>();
-    return new Map(rows.map((r) => [r.supplierId, parseFloat(r.net)]));
+  /**
+   * What each supplier is owed that is not on a settlement bill yet.
+   * Bilty: the whole purchase is owed from arrival, sold or not, so this is the
+   * lot's purchase value less the part already billed. Commission: net of the
+   * unbilled sales. Finalised bills keep the amounts they were made with.
+   */
+  async unbilledBySupplier(organizationId: string): Promise<Map<string, number>> {
+    const [bilty, sales] = await Promise.all([
+      this.stockLots
+        .createQueryBuilder('lot')
+        .leftJoin('arrivals', 'arr', 'arr.id::text = lot.arrival_id')
+        .leftJoin(
+          (q) => q
+            .select('sl.lot_id', 'lot_id')
+            .addSelect(`SUM(${LINE_BASE})`, 'base')
+            .from(SaleLine, 'sl')
+            .where('sl.supplier_bill_id IS NOT NULL')
+            .groupBy('sl.lot_id'),
+          'billed',
+          'billed.lot_id = lot.id',
+        )
+        .select('lot.supplier_id', 'supplierId')
+        .addSelect(
+          'SUM(ROUND(GREATEST(CASE WHEN lot.weight_arrived > 0 THEN lot.weight_arrived ELSE lot.qty_arrived END - COALESCE(billed.base, 0), 0) * lot.rate, 2))',
+          'net',
+        )
+        .where('lot.organization_id = :organizationId', { organizationId })
+        .andWhere(IS_BILTY)
+        .groupBy('lot.supplier_id')
+        .getRawMany<{ supplierId: string; net: string }>(),
+      this.saleLines
+        .createQueryBuilder('sl')
+        .innerJoin('stock_lots', 'lot', 'lot.id = sl.lot_id')
+        .innerJoin('sales', 's', 's.id = sl.sale_id')
+        .leftJoin('arrivals', 'arr', 'arr.id::text = lot.arrival_id')
+        .select('lot.supplier_id', 'supplierId')
+        .addSelect('SUM(sl.net_amount)', 'net')
+        .where('s.organization_id = :organizationId', { organizationId })
+        .andWhere('sl.supplier_bill_id IS NULL')
+        .andWhere(`NOT ${IS_BILTY}`)
+        .groupBy('lot.supplier_id')
+        .getRawMany<{ supplierId: string; net: string }>(),
+    ]);
+    const owed = new Map<string, number>();
+    for (const r of [...bilty, ...sales]) {
+      owed.set(r.supplierId, round2((owed.get(r.supplierId) ?? 0) + parseFloat(r.net)));
+    }
+    return owed;
   }
 
   /** Settlement-side deductions per supplier from finalised bills (labour/crate/other). */

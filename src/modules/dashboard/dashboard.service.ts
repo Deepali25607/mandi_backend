@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Between, Repository } from 'typeorm';
 import { AuthUser } from '@/common/decorators/current-user.decorator';
 import { PaymentMode, TransferDirection } from '@/common/enums/domain.enum';
+import { Role } from '@/common/enums/role.enum';
 import { Item } from '@/modules/items/item.entity';
 import { Customer } from '@/modules/customers/customer.entity';
 import { Supplier } from '@/modules/suppliers/supplier.entity';
@@ -14,7 +15,7 @@ import { Expense } from '@/modules/expenses/expense.entity';
 import { CashTransfer } from '@/modules/cash-transfers/cash-transfer.entity';
 import { InventoryService } from '@/modules/inventory/inventory.service';
 import { OutstandingService } from '@/modules/outstanding/outstanding.service';
-import { SettlementsService } from '@/modules/settlements/settlements.service';
+import { IS_BILTY, LINE_NET, SettlementsService } from '@/modules/settlements/settlements.service';
 
 export interface KpiCard {
   key: string;
@@ -101,7 +102,7 @@ export class DashboardService {
       todayArrival,
       todayCollections,
       todayCommission,
-      todayMarketFee,
+      grossProfit,
       cashInHand,
       inventory,
       outstanding,
@@ -116,7 +117,7 @@ export class DashboardService {
       this.sumArrivals(organizationId, branchId, today),
       this.sumCollections(organizationId, branchId, today, today),
       this.sumSaleField(organizationId, branchId, 'commission_amount', today),
-      this.sumSaleField(organizationId, branchId, 'market_fee_amount', today),
+      this.grossProfit(organizationId, branchId, today, user.role === Role.ORG_ADMIN),
       this.cashInHand(user, today),
       this.inventoryService.summary(organizationId, branchId),
       this.outstandingService.summary(organizationId),
@@ -130,7 +131,6 @@ export class DashboardService {
 
     // Dashboard shows total on-hand quantity (not value) per the owner's ask.
     const inventoryQty = inventory.reduce((s, r) => s + r.qtyAvailable, 0);
-    const grossProfit = round2(todayCommission + todayMarketFee);
 
     return {
       asOf: new Date().toISOString(),
@@ -144,7 +144,7 @@ export class DashboardService {
         { key: 'outstandingPayable', label: 'To Pay', value: outstanding.payable, format: 'currency', icon: 'payable' },
         { key: 'inventoryValue', label: 'Inventory Qty', value: round2(inventoryQty), format: 'count', icon: 'box' },
         { key: 'commissionEarned', label: "Commission (today)", value: round2(todayCommission), format: 'currency', icon: 'percent' },
-        { key: 'grossProfit', label: 'Gross Profit (today)', value: grossProfit, format: 'currency', icon: 'trend' },
+        { key: 'grossProfit', label: 'Gross Profit (today)', value: round2(grossProfit), format: 'currency', icon: 'trend' },
       ],
       charts: {
         dailySalesTrend: salesTrend,
@@ -263,6 +263,32 @@ export class DashboardService {
     const r = await this.sales
       .createQueryBuilder('s')
       .select(`COALESCE(SUM(s.${field}),0)`, 'v')
+      .where('s.organization_id = :org', { org })
+      .andWhere('s.branch_id = :branch', { branch })
+      .andWhere('s.date = :date', { date })
+      .getRawOne<{ v: string }>();
+    return parseFloat(r?.v ?? '0');
+  }
+
+  /**
+   * What the agent earned on the day's sales, before expenses.
+   * Bilty: sale value less purchase value of the goods sold. Commission (and
+   * lines with no lot): commission + market fee, plus the dual-rate margin —
+   * which is confidential, so only the Org Admin's figure includes it.
+   */
+  private async grossProfit(org: string, branch: string, date: string, withDualMargin: boolean): Promise<number> {
+    const earned = `sl.gross_amount - (${LINE_NET})`;
+    const r = await this.saleLines
+      .createQueryBuilder('sl')
+      .innerJoin('sales', 's', 's.id = sl.sale_id')
+      .leftJoin('stock_lots', 'lot', 'lot.id = sl.lot_id')
+      .leftJoin('arrivals', 'arr', 'arr.id::text = lot.arrival_id')
+      .select(
+        withDualMargin
+          ? `COALESCE(SUM(${earned}),0)`
+          : `COALESCE(SUM(CASE WHEN ${IS_BILTY} THEN ${earned} ELSE sl.commission_amount + sl.market_fee_amount END),0)`,
+        'v',
+      )
       .where('s.organization_id = :org', { org })
       .andWhere('s.branch_id = :branch', { branch })
       .andWhere('s.date = :date', { date })

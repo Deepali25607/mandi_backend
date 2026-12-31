@@ -31,7 +31,7 @@ export interface SupplierOutstandingRow {
   paid: number;
   balance: number;
   salesNet: number; // informational: total net sales attributable (all time)
-  unbilled: number; // sales net not yet settled into a bill
+  unbilled: number; // owed but not yet billed: Bilty purchases + commission sales net
 }
 
 export interface AgingBucket {
@@ -85,11 +85,11 @@ export class OutstandingService {
   }
 
   async supplierOutstanding(organizationId: string): Promise<SupplierOutstandingRow[]> {
-    const [suppliers, salesNetMap, billNetMap, billedSalesNetMap, paidMap, adjMap] = await Promise.all([
+    const [suppliers, salesNetMap, billNetMap, unbilledMap, paidMap, adjMap] = await Promise.all([
       this.suppliers.find({ where: { organizationId } }),
       this.settlementsService.netSalesBySupplier(organizationId),
       this.settlementsService.billNetBySupplier(organizationId),
-      this.settlementsService.billedSalesNetBySupplier(organizationId),
+      this.settlementsService.unbilledBySupplier(organizationId),
       this.settlementsService.paymentsBySupplier(organizationId),
       this.adjustmentsService.totalsBySupplier(organizationId),
     ]);
@@ -101,17 +101,16 @@ export class OutstandingService {
         const paid = paidMap.get(s.id) ?? 0;
         const adjustments = adjMap.get(s.id) ?? 0;
         const salesNet = salesNetMap.get(s.id) ?? 0;
-        const billedSalesNet = billedSalesNetMap.get(s.id) ?? 0;
-        const unbilled = round2(salesNet - billedSalesNet);
+        const unbilled = unbilledMap.get(s.id) ?? 0;
         return {
           supplierId: s.id,
           code: s.code,
           name: s.name,
           village: s.village,
           opening,
-          // The supplier is owed their sales net as soon as goods are sold:
-          // `billed` = finalised settlement bills (net payable, after labour/
-          // crate/other deductions), `unbilled` = sales net not yet billed.
+          // Bilty goods are owed in full from arrival, commission goods as soon
+          // as they are sold: `billed` = finalised settlement bills (net payable,
+          // after deductions), `unbilled` = the part not on a bill yet.
           // Both count toward what we owe; plus signed rate/weight adjustments.
           billed: round2(billed),
           adjustments: round2(adjustments),
